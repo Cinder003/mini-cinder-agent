@@ -1,0 +1,101 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# LiteLLM proxy config (Docker: mounted as /app/config.yaml)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Cinder uses CINDER_MODEL_PROVIDER=litellm and CINDER_MODEL matching a model_name
+# below. Upstream API keys are passed from the repo root .env via docker-compose.
+#
+# Docs: https://docs.litellm.ai/docs/proxy/configs
+# ─────────────────────────────────────────────────────────────────────────────
+
+model_list:
+  # ── Anthropic ───────────────────────────────────────────────────────────────
+  - model_name: claude-sonnet-4-6
+    litellm_params:
+      model: anthropic/claude-sonnet-4-6
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: claude-opus-4-6
+    litellm_params:
+      model: anthropic/claude-opus-4-6
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: claude-haiku-4-5
+    litellm_params:
+      model: anthropic/claude-haiku-4-5-20251001
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # ── OpenAI ──────────────────────────────────────────────────────────────────
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+  # ── Ollama (local, no key needed) ───────────────────────────────────────────
+  - model_name: ollama/llama3.2
+    litellm_params:
+      model: ollama/llama3.2
+      api_base: http://ollama:11434
+
+  - model_name: ollama/qwen2.5-coder
+    litellm_params:
+      model: ollama/qwen2.5-coder:32b
+      api_base: http://ollama:11434
+
+  - model_name: ollama/deepseek-coder
+    litellm_params:
+      model: ollama/deepseek-coder-v2
+      api_base: http://ollama:11434
+
+  # ── Groq (fast inference) ───────────────────────────────────────────────────
+  - model_name: groq/llama-3.1-70b
+    litellm_params:
+      model: groq/llama-3.1-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+
+  # ── Google Gemini (AI Studio key: GEMINI_API_KEY) ────────────────────────────
+  - model_name: gemini-2.5-pro
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+
+  # ── Generic aliases ──────────────────────────────────────────────────────────
+  - model_name: default
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+
+  - model_name: fast
+    litellm_params:
+      model: anthropic/claude-haiku-4-5-20251001
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: powerful
+    litellm_params:
+      model: anthropic/claude-opus-4-6
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+# ── General proxy settings ────────────────────────────────────────────────────
+litellm_settings:
+  drop_params: true
+  request_timeout: 600
+  cache: true
+  cache_params:
+    type: redis
+    host: os.environ/REDIS_HOST
+    port: os.environ/REDIS_PORT
+    password: os.environ/REDIS_PASSWORD
+    namespace: os.environ/LITELLM_CACHE_NAMESPACE
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/LITELLM_DATABASE_URL
+
+router_settings:
+  num_retries: 2
+  retry_after: 5

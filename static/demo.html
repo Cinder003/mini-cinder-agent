@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cinder agent demo</title>
+  <style>
+    :root {
+      font-family: system-ui, sans-serif;
+      line-height: 1.45;
+      color: #1a1a1a;
+      background: #f4f4f5;
+    }
+    body { max-width: 52rem; margin: 1.5rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.25rem; font-weight: 600; }
+    fieldset {
+      border: 1px solid #d4d4d8;
+      border-radius: 8px;
+      background: #fff;
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+    }
+    legend { font-weight: 600; font-size: 0.85rem; }
+    label { display: block; font-size: 0.8rem; color: #52525b; margin-top: 0.5rem; }
+    input[type="text"], textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 0.5rem 0.6rem;
+      border: 1px solid #d4d4d8;
+      border-radius: 6px;
+      font: inherit;
+    }
+    textarea { min-height: 5rem; resize: vertical; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+    button {
+      cursor: pointer;
+      padding: 0.45rem 0.85rem;
+      border-radius: 6px;
+      border: 1px solid #27272a;
+      background: #27272a;
+      color: #fafafa;
+      font: inherit;
+    }
+    button.secondary {
+      background: #fff;
+      color: #27272a;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #status { font-size: 0.85rem; color: #52525b; margin: 0.5rem 0; }
+    #log {
+      font-family: ui-monospace, monospace;
+      font-size: 0.75rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #18181b;
+      color: #e4e4e7;
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      min-height: 12rem;
+      max-height: 28rem;
+      overflow: auto;
+    }
+    .hint { font-size: 0.8rem; color: #71717a; margin-top: 0.75rem; }
+  </style>
+</head>
+<body>
+  <h1>Cinder FastAPI — minimal client</h1>
+  <p class="hint">
+    Start the API (<code>uvicorn main:app --port 8000</code> from <code>cinder_fastapi</code>),
+    then open this page at
+    <a href="/ui/demo.html"><code>/ui/demo.html</code></a>
+    (same origin avoids CORS issues with SSE).
+  </p>
+
+  <fieldset>
+    <legend>API base</legend>
+    <label for="baseUrl">Base URL (leave empty to use this page’s origin)</label>
+    <input type="text" id="baseUrl" placeholder="http://127.0.0.1:8000" autocomplete="off" />
+  </fieldset>
+
+  <fieldset>
+    <legend>Thread</legend>
+    <div class="row">
+      <button type="button" id="btnThread">Create thread</button>
+      <span id="threadIdLabel">thread_id: —</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Prompt</legend>
+    <label for="prompt">Message</label>
+    <textarea id="prompt" placeholder="Analyze the codebase"></textarea>
+    <div class="row">
+      <button type="button" id="btnSend" disabled>Send prompt &amp; open SSE</button>
+      <button type="button" class="secondary" id="btnClose" disabled>Close SSE</button>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Stream log</legend>
+    <div id="status">Idle.</div>
+    <div id="log"></div>
+  </fieldset>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const logEl = $("log");
+      const statusEl = $("status");
+
+      let threadId = null;
+      let es = null;
+      let streamDone = false;
+      let assembledTextByItem = {};
+      let currentAgentItemId = null;
+
+      function base() {
+        const v = $("baseUrl").value.trim();
+        return v || window.location.origin;
+      }
+
+      function log(line) {
+        logEl.textContent += line + "\n";
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function setStatus(t) {
+        statusEl.textContent = t;
+      }
+
+      function closeSse() {
+        if (es) {
+          es.close();
+          es = null;
+        }
+        $("btnClose").disabled = true;
+      }
+
+      $("btnClose").addEventListener("click", () => {
+        closeSse();
+        setStatus("SSE closed by user.");
+      });
+
+      $("btnThread").addEventListener("click", async () => {
+        closeSse();
+        logEl.textContent = "";
+        assembledTextByItem = {};
+        currentAgentItemId = null;
+        setStatus("Creating thread…");
+        try {
+          const r = await fetch(base() + "/threads", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          const text = await r.text();
+          if (!r.ok) {
+            setStatus("Error " + r.status);
+            log(text);
+            return;
+          }
+          const data = JSON.parse(text);
+          threadId = data.thread && data.thread.id;
+          $("threadIdLabel").textContent = "thread_id: " + (threadId || "?");
+          $("btnSend").disabled = !threadId;
+          setStatus("Thread ready.");
+          log("POST /threads → " + text);
+        } catch (e) {
+          setStatus("Network error");
+          log(String(e));
+        }
+      });
+
+      $("btnSend").addEventListener("click", async () => {
+        if (!threadId) return;
+        closeSse();
+        logEl.textContent = "";
+        assembledTextByItem = {};
+        currentAgentItemId = null;
+        const prompt = $("prompt").value.trim() || "Hello";
+        setStatus("Starting turn…");
+        try {
+          const r = await fetch(
+            base() + "/threads/" + encodeURIComponent(threadId) + "/turns",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ input: prompt }),
+            }
+          );
+          const text = await r.text();
+          log("POST /threads/…/turns → " + r.status + "\n" + text);
+          if (!r.ok) {
+            setStatus("Turn start failed.");
+            return;
+          }
+          const data = JSON.parse(text);
+          const turnId = data.turn && data.turn.id;
+          if (!turnId) {
+            setStatus("No turn.id in response.");
+            return;
+          }
+          setStatus("Listening SSE for turn " + turnId + "…");
+          $("btnClose").disabled = false;
+          streamDone = false;
+
+          const streamUrl =
+            base() +
+            "/threads/" +
+            encodeURIComponent(threadId) +
+            "/turns/" +
+            encodeURIComponent(turnId) +
+            "/stream";
+          log("EventSource: " + streamUrl);
+
+          es = new EventSource(streamUrl);
+
+          es.onopen = function () {
+            log("[SSE open]");
+          };
+
+          es.onmessage = function (ev) {
+            if (!ev.data) return;
+            log("[message] " + ev.data);
+            try {
+              const payload = JSON.parse(ev.data);
+              const method = payload && payload.method;
+              const params = payload && payload.params ? payload.params : {};
+
+              // Track active agentMessage item ids to safely assemble deltas.
+              if (method === "item/started" && params.item && params.item.type === "agentMessage") {
+                currentAgentItemId = params.item.id || null;
+                if (currentAgentItemId && !assembledTextByItem[currentAgentItemId]) {
+                  assembledTextByItem[currentAgentItemId] = "";
+                }
+              }
+
+              if (method === "item/agentMessage/delta") {
+                const itemId = params.item_id || currentAgentItemId;
+                const delta = typeof params.delta === "string" ? params.delta : "";
+                if (itemId && delta) {
+                  // Append only. Never prepend, never reverse.
+                  assembledTextByItem[itemId] = (assembledTextByItem[itemId] || "") + delta;
+                  log("[assembled " + itemId + "] " + assembledTextByItem[itemId]);
+                }
+              }
+
+              if (
+                method === "turn/completed" ||
+                method === "turn/failed" ||
+                method === "turn/interrupted"
+              ) {
+                streamDone = true;
+                closeSse();
+                setStatus("Turn finished (" + method + ").");
+                log("[SSE closed after terminal event]");
+              }
+            } catch (_) {
+              // Ignore non-JSON event payloads.
+            }
+          };
+
+          es.addEventListener("ping", function (ev) {
+            log("[ping]");
+          });
+
+          es.onerror = function () {
+            if (streamDone) return;
+            log("[SSE error or stream ended — connection may close]");
+            if (es && es.readyState === EventSource.CLOSED) {
+              setStatus("SSE closed.");
+              $("btnClose").disabled = true;
+            }
+          };
+        } catch (e) {
+          setStatus("Network error");
+          log(String(e));
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

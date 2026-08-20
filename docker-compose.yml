@@ -1,0 +1,163 @@
+services:
+  cinder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: cinder-agent
+    restart: unless-stopped
+    ports:
+      - "${CINDER_PORT:-8000}:8000"
+    environment:
+      HOME: /home/cinder
+      CINDER_HOME: /home/cinder/.cinder
+      # The deployed stack is gateway-only: Cinder talks to LiteLLM, and only
+      # LiteLLM holds upstream provider credentials.
+      CINDER_MODEL_PROVIDER: "litellm"
+      CINDER_MODEL: "${CINDER_MODEL:-gemini-2.5-pro}"
+      CINDER_DEFAULT_CWD: "${CINDER_DEFAULT_CWD:-/workspace}"
+      CINDER_STATE_DIR: "${CINDER_STATE_DIR:-/app/state}"
+      CINDER_APPROVAL_POLICY: "${CINDER_APPROVAL_POLICY:-auto_approve}"
+      CINDER_MAX_TOKENS: "${CINDER_MAX_TOKENS:-8192}"
+      CINDER_MAX_LOOP_TURNS: "${CINDER_MAX_LOOP_TURNS:-50}"
+      CINDER_SANDBOX: "${CINDER_SANDBOX:-false}"
+      CINDER_ENABLE_MEMORY: "${CINDER_ENABLE_MEMORY:-true}"
+      CINDER_COLLAB_TOOLS_ENABLED: "${CINDER_COLLAB_TOOLS_ENABLED:-true}"
+      CINDER_AGENT_JOBS_TOOLS_ENABLED: "${CINDER_AGENT_JOBS_TOOLS_ENABLED:-true}"
+      CINDER_DEFAULT_MODE_REQUEST_USER_INPUT: "${CINDER_DEFAULT_MODE_REQUEST_USER_INPUT:-true}"
+      CINDER_MCP_RESOURCE_TOOLS_ENABLED: "${CINDER_MCP_RESOURCE_TOOLS_ENABLED:-false}"
+      CINDER_MCP_PROMPT_TOOLS_ENABLED: "${CINDER_MCP_PROMPT_TOOLS_ENABLED:-false}"
+      CINDER_FAKE_RESPONSE_TEXT: "${CINDER_FAKE_RESPONSE_TEXT:-[Fake provider: no turns configured]}"
+      CINDER_FAKE_TOOL_JSON: "${CINDER_FAKE_TOOL_JSON:-}"
+      CINDER_BRIDGE_ENABLED: "${CINDER_BRIDGE_ENABLED:-false}"
+      CINDER_BRIDGE_BIN: "${CINDER_BRIDGE_BIN:-cinder}"
+      CINDER_BRIDGE_CWD: "${CINDER_BRIDGE_CWD:-}"
+      CINDER_BRIDGE_CONFIG_OVERRIDES: "${CINDER_BRIDGE_CONFIG_OVERRIDES:-}"
+      CINDER_BRIDGE_AUTO_APPROVE: "${CINDER_BRIDGE_AUTO_APPROVE:-true}"
+      CINDER_BRIDGE_APPROVAL_DECISION: "${CINDER_BRIDGE_APPROVAL_DECISION:-accept}"
+      LITELLM_BASE_URL: "${LITELLM_BASE_URL:-http://litellm:4000/v1}"
+      LITELLM_API_KEY: "${LITELLM_API_KEY:-sk-litellm-dev}"
+      LITELLM_API_MODE: "${LITELLM_API_MODE:-chat_completions}"
+      LITELLM_TIMEOUT: "${LITELLM_TIMEOUT:-900}"
+      LITELLM_MAX_RETRIES: "${LITELLM_MAX_RETRIES:-3}"
+    volumes:
+      - cinder_state:/app/state
+      - ${CINDER_WORKSPACE_DIR:?Set CINDER_WORKSPACE_DIR to the host folder or repo the agent should work in}:/workspace
+      - ${CINDER_HOME_DIR:-./.cinder}:/home/cinder/.cinder
+    depends_on:
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - cinder_net
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: litellm-proxy
+    restart: unless-stopped
+    ports:
+      - "${LITELLM_PORT:-4000}:4000"
+    environment:
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:-sk-litellm-dev}"
+      LITELLM_DATABASE_URL: "${LITELLM_DATABASE_URL:-postgresql://litellm:litellm@postgres:5432/litellm}"
+      REDIS_HOST: "${REDIS_HOST:-redis}"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-cinderredis}"
+      LITELLM_CACHE_NAMESPACE: "${LITELLM_CACHE_NAMESPACE:-cinder}"
+    volumes:
+      - ./infrastructure/litellm/config.yaml:/app/config.yaml:ro
+    # Fewer workers = faster first-ready for healthchecks on modest machines.
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "2"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    # /health is authenticated when master_key is set; first responses can exceed 10s while DB/Prisma/workers warm up.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os,urllib.request as u;k=os.environ.get('LITELLM_MASTER_KEY','');r=u.Request('http://127.0.0.1:4000/health',headers={'Authorization':'Bearer '+k});u.urlopen(r,timeout=50)"
+      interval: 20s
+      timeout: 60s
+      retries: 5
+      start_period: 120s
+    networks:
+      - cinder_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: cinder-redis
+    restart: unless-stopped
+    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\""]
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-cinderredis}"
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - cinder_net
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: cinder-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-litellm}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-litellm}"
+      POSTGRES_DB: "${POSTGRES_DB:-litellm}"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - cinder_net
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - cinder_net
+    profiles:
+      - local-llm
+
+volumes:
+  cinder_state:
+  postgres_data:
+  redis_data:
+  ollama_models:
+
+networks:
+  cinder_net:
+    driver: bridge
